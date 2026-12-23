@@ -1,7 +1,7 @@
 """Snowflake tap class."""
 
-from singer_sdk import SQLTap
 from singer_sdk import typing as th  # JSON schema typing helpers
+from singer_sdk.sql import SQLTap
 
 from tap_snowflake.client import SnowflakeStream
 
@@ -14,7 +14,7 @@ class TapSnowflake(SQLTap):
     name = "tap-snowflake"
     package_name = "meltanolabs-tap-snowflake"
 
-    # From https://docs.snowflake.com/en/user-guide/sqlalchemy.html#connection-parameters  # noqa: E501
+    # From https://docs.snowflake.com/en/user-guide/sqlalchemy.html#connection-parameters
     config_jsonschema = th.PropertiesList(
         th.Property(
             "user",
@@ -108,6 +108,68 @@ class TapSnowflake(SQLTap):
                 "reasons. Do not specify `tables` if you intend to discover the entire "
                 "available catalog. See readme for more details on the tables "
                 "configuration parameter."
+            ),
+        ),
+        # Declared explicitly (rather than relying on the SDK's built-in
+        # BATCH_CONFIG, merged in automatically for the BATCH capability) so that
+        # `encoding.format` also allows `arrow`, which this tap supports in
+        # addition to the SDK's default `jsonl`/`parquet`. The SDK only merges in
+        # its own version of a property that isn't already declared here.
+        th.Property(
+            "batch_config",
+            title="Batch Configuration",
+            description="Configuration for BATCH message capabilities.",
+            wrapped=th.ObjectType(
+                th.Property(
+                    "encoding",
+                    title="Batch Encoding Configuration",
+                    description=(
+                        "Specifies the format and compression of the batch files."
+                    ),
+                    wrapped=th.ObjectType(
+                        th.Property(
+                            "format",
+                            th.StringType,
+                            allowed_values=["jsonl", "parquet", "arrow"],
+                            title="Batch Encoding Format",
+                            description="Format to use for batch files.",
+                        ),
+                        th.Property(
+                            "compression",
+                            th.StringType,
+                            allowed_values=["gzip", "none"],
+                            title="Batch Compression Format",
+                            description="Compression format to use for batch files.",
+                        ),
+                    ),
+                ),
+                th.Property(
+                    "storage",
+                    title="Batch Storage Configuration",
+                    description=(
+                        "Defines the storage layer to use when writing batch files."
+                    ),
+                    wrapped=th.ObjectType(
+                        th.Property(
+                            "root",
+                            th.StringType,
+                            title="Batch Storage Root",
+                            description="Root path to use when writing batch files.",
+                        ),
+                        th.Property(
+                            "prefix",
+                            th.StringType,
+                            title="Batch Storage Prefix",
+                            description="Prefix to use when writing batch files.",
+                        ),
+                    ),
+                ),
+                th.Property(
+                    "batch_size",
+                    th.IntegerType,
+                    title="Batch Size",
+                    description="Maximum number of records in each BATCH file",
+                ),
             ),
         ),
     ).to_dict()

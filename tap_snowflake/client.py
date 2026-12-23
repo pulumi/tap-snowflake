@@ -5,9 +5,10 @@ This includes SnowflakeStream and SnowflakeConnector.
 
 from __future__ import annotations
 
+import base64
 import contextlib
-import datetime
 import sys
+from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import cached_property
@@ -15,46 +16,37 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-import singer_sdk.helpers._typing
 import sqlalchemy
+import sqlalchemy.engine
+import sqlalchemy.engine.reflection
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
-from singer_sdk import SQLConnector, SQLStream, metrics
+from singer_sdk import metrics
+from singer_sdk import typing as th
 from singer_sdk.exceptions import ConfigValidationError
+from singer_sdk.helpers._batch import BaseBatchFileEncoding, BatchConfig
+from singer_sdk.sql import SQLConnector, SQLStream
+from singer_sdk.sql.connector import SQLToJSONSchema
 from singer_sdk.streams.core import REPLICATION_FULL_TABLE, REPLICATION_INCREMENTAL
-from snowflake.sqlalchemy import URL
+from snowflake.sqlalchemy import TIMESTAMP_LTZ, TIMESTAMP_NTZ, TIMESTAMP_TZ, URL
 from sqlalchemy.sql import text
 
+from tap_snowflake.batch import rechunk, write_arrow_file
+
+if sys.version_info >= (3, 12):
+    from typing import override
+else:
+    from typing_extensions import override
+
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping, Sequence
 
     from singer_sdk.helpers import types
-    from singer_sdk.helpers._batch import BaseBatchFileEncoding, BatchConfig
+    from singer_sdk.sql.connector import FullyQualifiedName
     from sqlalchemy.engine import Connection, CursorResult
     from sqlalchemy.sql import Executable
     from sqlalchemy.sql.elements import TextClause
-
-unpatched_conform = singer_sdk.helpers._typing._conform_primitive_property
-
-
-def patched_conform(
-    elem: Any,
-    property_schema: dict,
-) -> Any:
-    """Overrides Singer SDK type conformance to prevent dates turning into datetimes.
-
-    Converts a primitive (i.e. not object or array) to a json compatible type.
-
-    Returns:
-        The appropriate json compatible type.
-    """
-    if isinstance(elem, datetime.date):
-        return elem.isoformat()
-
-    return unpatched_conform(elem=elem, property_schema=property_schema)
-
-
-singer_sdk.helpers._typing._conform_primitive_property = patched_conform
+    from sqlalchemy.sql.selectable import Select
 
 
 class SnowflakeAuthMethod(Enum):
@@ -95,8 +87,35 @@ class TableProfile:
     size_in_mb: int | None
 
 
+class SnowflakeToJSONSchema(SQLToJSONSchema):
+    """Snowflake to JSON schema.
+
+    We can't take advantage of this instance to map the type of VARIANT, ARRAY, and
+    OBJECT columns because snowflake-sqlalchemy returns JSON strings:
+
+    https://github.com/snowflakedb/snowflake-sqlalchemy/blob/31062877ae013e0fda3194142055b9aea58acdfc/README.md#variant-array-and-object-support
+    """
+
+
 class SnowflakeConnector(SQLConnector):
     """Connects to the Snowflake SQL source."""
+
+    sql_to_jsonschema_converter = SnowflakeToJSONSchema
+
+    @override
+    def to_jsonschema_type(
+        self,
+        sql_type: (
+            str
+            | sqlalchemy.types.TypeEngine[Any]
+            | type[sqlalchemy.types.TypeEngine[Any]]
+            | Any
+        ),
+    ) -> dict[str, Any]:
+        # These are not subclasses of the SQLAlchemy date and time types
+        if isinstance(sql_type, (TIMESTAMP_LTZ, TIMESTAMP_NTZ, TIMESTAMP_TZ)):
+            return th.DateTimeType.type_dict
+        return super().to_jsonschema_type(sql_type)
 
     def get_private_key(self) -> bytes:
         """Get private key from the right location."""
@@ -110,6 +129,10 @@ class SnowflakeConnector(SQLConnector):
                 key_content = key.read()
         else:
             key_content = self.config["private_key"].encode()
+            # Allow the key to be base64-encoded, so it can fit in a single-line
+            # environment variable.
+            if not key_content.strip().startswith(b"-----BEGIN"):
+                key_content = base64.b64decode(key_content)
 
         p_key = serialization.load_pem_private_key(
             key_content,
@@ -157,7 +180,7 @@ class SnowflakeConnector(SQLConnector):
         for option in ["database", "schema", "warehouse", "role"]:
             if config.get(option):
                 params[option] = config.get(option)
-                
+
         return URL(**params)
 
     @contextlib.contextmanager
@@ -181,7 +204,6 @@ class SnowflakeConnector(SQLConnector):
             A SQLAlchemy engine.
         """
         connect_args: dict[str, Any] = {
-            "client_request_mfa_token": True,
             "client_store_temporary_credential": True,
         }
         if self.auth_method == SnowflakeAuthMethod.KEY_PAIR:
@@ -192,6 +214,8 @@ class SnowflakeConnector(SQLConnector):
             echo=False,
             pool_timeout=10,
             connect_args=connect_args,
+            # Keep VARIANT, OBJECT and ARRAY as JSON text, as the discovered schema says
+            enable_structured_type_json=False,
         )
 
         if self.auth_method == SnowflakeAuthMethod.BROWSER:
@@ -202,13 +226,23 @@ class SnowflakeConnector(SQLConnector):
                 with self._redirect_stdout_to_stderr():
                     return original_connect(*args, **kwargs)
 
-            engine.connect = wrapped_connect  # type: ignore[method-assign]
+            engine.connect = wrapped_connect  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
 
         return engine
 
     # overridden to filter out the information_schema from catalog discovery
-    def discover_catalog_entries(self) -> list[dict]:
+    def discover_catalog_entries(
+        self,
+        *,
+        exclude_schemas: Sequence[str] = (),
+        reflect_indices: bool = True,
+    ) -> list[dict]:
         """Return a list of catalog entries from discovery.
+
+        Args:
+            exclude_schemas: A list of schema names to exclude from discovery.
+            reflect_indices: Whether to reflect indices to detect potential primary
+                keys.
 
         Returns:
             The discovered catalog entries as a list.
@@ -217,54 +251,55 @@ class SnowflakeConnector(SQLConnector):
         tables = [t.lower() for t in self.config.get("tables", [])]
         engine = self.create_engine()
         inspected = sqlalchemy.inspect(engine)
-        tables = [t.lower() for t in tables]
-        if tables:
-            table_database_schemas = set((x.split(".")[0], x.split(".")[1]) for x in tables)
-            table_schema_names = {}
-            for database, schema in table_database_schemas:
-                if database not in table_schema_names:
-                    table_schema_names[database] = []
-                table_schema_names[database].append(schema)
-        else:
-            table_schema_names = {}
-            self.logger.warning(
-                "No tables specified in config. "
-                "Will not be able to discover catalog entries.",
-            )
-            return []
-            
-        for database, schemas in table_schema_names.items():
-            for schema in schemas:
-                if schema not in inspected.get_schema_names(database=database, schema=schema):
-                    self.logger.warning(
-                        f"Schema '{schema}' on '{database}' not found in Snowflake. "
-                        "Skipping catalog discovery.",
-                    )
-                    continue
-                self.logger.info(
-                    f"Discovering catalog entries for '{database}.{schema}'",)
-                # Iterate through each table and view of relevant schemas
-                for table_name in inspected.get_table_names(schema=schema, database=database):
-                    if f"{database}.{schema}.{table_name}".lower() in tables:
-                        catalog_entry = self.discover_catalog_entry(
-                            engine,
-                            inspected,
-                            schema,
-                            table_name,
-                            False,
-                        )
-                        result.append(catalog_entry.to_dict())
-                for view_name in inspected.get_view_names(schema=schema, database=database):
-                    if f"{database}.{schema}.{view_name}".lower() in tables:
-                        catalog_entry = self.discover_catalog_entry(
-                            engine,
-                            inspected,
-                            schema,
-                            view_name,
-                            True,
-                        )
-                        result.append(catalog_entry.to_dict())
-                        
+        table_schema_names: list[str] = list(
+            ()  # No tables specified
+            if not tables
+            else {x.split(".")[0] for x in tables}  # Get the schema from each table
+        )
+        if not table_schema_names:
+            table_schema_names = [
+                self._dialect.identifier_preparer.quote(schema_name)
+                for schema_name in self.get_schema_names(engine, inspected)
+                if schema_name.lower() != "information_schema"
+            ]
+
+        object_kinds = (
+            (sqlalchemy.engine.reflection.ObjectKind.TABLE, False),
+            (sqlalchemy.engine.reflection.ObjectKind.ANY_VIEW, True),
+        )
+        for schema_name in table_schema_names:
+            # Iterate through each table and view of relevant schemas
+            if schema_name in exclude_schemas:
+                continue
+
+            primary_keys = inspected.get_multi_pk_constraint(schema=schema_name)
+
+            if reflect_indices:
+                indices = inspected.get_multi_indexes(schema=schema_name)
+            else:
+                indices = {}
+
+            for object_kind, is_view in object_kinds:
+                columns = inspected.get_multi_columns(
+                    schema=schema_name,
+                    kind=object_kind,
+                )
+
+                result.extend(
+                    self.discover_catalog_entry(
+                        engine,
+                        inspected,
+                        schema_name,
+                        table,
+                        is_view,
+                        reflected_columns=columns[schema, table],
+                        reflected_pk=primary_keys.get((schema, table)),
+                        reflected_indices=indices.get((schema, table), []),
+                    ).to_dict()
+                    for schema, table in columns
+                    if not tables or (f"{schema_name}.{table}" in tables)
+                )
+
         return result
 
     def get_table_profile(
@@ -355,6 +390,43 @@ class SnowflakeStream(SQLStream):
 
     connector_class = SnowflakeConnector
 
+    @override
+    def get_batch_config(self, config: Mapping) -> BatchConfig | None:
+        """Return the batch config for this stream.
+
+        Args:
+            config: Tap configuration dictionary.
+
+        Returns:
+            Batch config for this stream.
+        """
+        raw = config.get("batch_config")
+        if not raw:
+            return None
+
+        if not raw.get("encoding"):
+            # A partial config (e.g. only default values for `storage` or
+            # `batch_size`) must not enable BATCH. Handled here rather than in the
+            # SDK's `get_batch_config`, which raises on a missing `encoding` in the
+            # SDK versions this tap supports.
+            self.logger.warning(
+                "Ignoring `batch_config` because it has no `encoding`. "
+                "Set `batch_config.encoding.format` to emit BATCH messages.",
+            )
+            return None
+
+        storage = deepcopy(raw.get("storage", {}))
+        storage.setdefault(
+            "root",
+            "file://.batch_files",  # Replace with "file://" for SDK 0.55+ to use a temp directory  # ruff: ignore[E501]
+        )
+        batch_config = {
+            "encoding": raw["encoding"],
+            "storage": storage,
+            "batch_size": raw.get("batch_size", 100_000),  # Up from SDK's 10,000
+        }
+        return BatchConfig.from_dict(batch_config)
+
     @property
     def is_sorted(self) -> bool:
         """Is sorted."""
@@ -367,25 +439,34 @@ class SnowflakeStream(SQLStream):
     ) -> None:
         """Sync batches, emitting BATCH messages.
 
-        This is a proposed replacement for the SDK internal SQLStream._sync_baches.
+        This is a proposed replacement for the SDK internal SQLStream._sync_batches.
         Per: https://github.com/meltano/sdk/issues/976
 
-        This version stores the max replication value before batch sync starts, and then
-        increments the stream state with this value after the sync operation completes.
+        For the internal-stage (JSONL) path, this version stores the max replication
+        value before batch sync starts, and then increments the stream state with this
+        value after the sync operation completes. Since any FULL_TABLE sync operations
+        may subsequently be run as INCREMENTAL, the querying of the max value is not
+        dependent upon running in INCREMENTAL mode.
 
-        Since any FULL_TABLE sync operations may subsequently be run as INCREMENTAL,
-        the querying of the max value is not dependent upon running in INCREMENTAL mode.
+        The Arrow path skips that query: it bookmarks each file as it's written (see
+        `get_batches_via_arrow_fetch`), and a max taken before the sync could be behind
+        those bookmarks if rows arrive during the sync.
 
         Args:
             batch_config: The batch configuration.
             context: Stream partition or context dictionary.
         """
+        if not self.selected:
+            return
+
         self._write_starting_replication_value(context)
 
-        # New: Collect the max value for the replication column.
+        # New: Collect the max value for the replication column. The Arrow path
+        # bookmarks each file as it's written instead, and a max taken before the
+        # sync could be behind those bookmarks if rows arrive during the sync.
         max_replication_key_value = None
-        if self.replication_key:
-            table_profile: TableProfile = self.connector.get_table_profile(  # type: ignore[attr-defined]
+        if self.replication_key and batch_config.encoding.format != "arrow":
+            table_profile: TableProfile = self.connector.get_table_profile(  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
                 full_table_name=self.fully_qualified_name,
                 stats={ProfileStats.COLUMN_MAX_VALUE},
                 profile_columns=[self.replication_key],
@@ -407,7 +488,7 @@ class SnowflakeStream(SQLStream):
             self._increment_stream_state(
                 latest_record={
                     self.replication_key: max_replication_key_value,  # type: ignore[dict-item]
-                },
+                },  # ty: ignore[invalid-argument-type]
                 context=context,
             )
         self._write_state_message()
@@ -430,14 +511,17 @@ class SnowflakeStream(SQLStream):
         if context:
             msg = f"Stream '{self.name}' does not support partitioning."
             raise NotImplementedError(msg)
-        yield from self.get_batches_from_internal_user_stage(batch_config, context)
+        if batch_config.encoding.format == "arrow":
+            yield from self.get_batches_via_arrow_fetch(batch_config, context)
+        else:
+            yield from self.get_batches_from_internal_user_stage(batch_config, context)
 
     def _get_full_table_copy_statement(
         self,
         sync_id: str,
         prefix: str,
         objects: list[str],
-        table_name: str,
+        table_name: FullyQualifiedName,
     ) -> tuple[TextClause, dict]:
         """Get FULL_TABLE copy statement and key bindings."""
         statement = [f"copy into '@~/tap-snowflake/{sync_id}/{prefix}' from "]
@@ -463,7 +547,7 @@ class SnowflakeStream(SQLStream):
         sync_id: str,
         prefix: str,
         objects: list[str],
-        table_name: str,
+        table_name: FullyQualifiedName,
         replication_key_value,
     ) -> tuple[TextClause, dict]:
         """Get INCREMENTAL copy statement and key bindings."""
@@ -550,9 +634,9 @@ class SnowflakeStream(SQLStream):
                 prefix=prefix,
                 context=context,
             )
-            self.connector.execute(copy_statement, **kwargs).all()  # type: ignore[attr-defined]
+            self.connector.execute(copy_statement, **kwargs).all()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
             # list available files
-            results = self.connector.execute(  # type: ignore[attr-defined]
+            results = self.connector.execute(  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
                 text(f"list '@~/tap-snowflake/{sync_id}/'"),
             ).all()
             # download available files
@@ -561,14 +645,101 @@ class SnowflakeStream(SQLStream):
             for result in results:
                 stage_path = result[0]
                 file_name = Path(stage_path).name
-                self.connector.execute(  # type: ignore[attr-defined]
+                self.connector.execute(  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
                     text(f"get '@~/{stage_path}' '{root}/{sync_id}'"),
                 )
                 files.append(f"{root}/{sync_id}/{file_name}")
         finally:
             # remove staged files
-            self.connector.execute(text(f"remove '@~/tap-snowflake/{sync_id}/'"))  # type: ignore[attr-defined]
-        yield (batch_config.encoding, files)
+            self.connector.execute(text(f"remove '@~/tap-snowflake/{sync_id}/'"))  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        yield (BaseBatchFileEncoding(format="jsonl", compression="gzip"), files)
+
+    def get_batches_via_arrow_fetch(
+        self,
+        batch_config: BatchConfig,
+        context: types.Context | None = None,
+    ) -> Iterable[tuple[BaseBatchFileEncoding, list[str]]]:
+        """Get Arrow IPC batches by fetching query results natively as Arrow.
+
+        Uses snowflake-connector-python's native Arrow result format
+        (``fetch_arrow_batches``) via the raw DBAPI cursor underlying the
+        SQLAlchemy connection, so results stream directly to Arrow with no
+        intermediate stage unload/download or JSON round-trip.
+
+        Each file is yielded as soon as it's written, so `_sync_batches` emits its
+        BATCH message, then STATE bookmarking the file's last replication key
+        value. Rows are ordered by the replication key, so an interrupted sync
+        resumes after the last written file.
+        """
+        if not self.selected:
+            return
+
+        query = self._build_select(context)
+        result = self.connector.execute(query)  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        arrow_batches = result.cursor.fetch_arrow_batches(
+            force_microsecond_precision=True,
+        )
+        # TODO(edgarrmondragon): Return `arrow_batches` from `get_record_batches`.
+        # https://github.com/meltano/sdk/issues/3830
+        # Once the SDK supports that hook, it rechunks, writes the files and advances
+        # state, so this loop and `tap_snowflake/batch.py` can be deleted.
+        key = self.replication_key
+        for table in rechunk(arrow_batches, batch_config.batch_size):
+            url = write_arrow_file(
+                table,
+                storage=batch_config.storage,
+                stream_name=self.name,
+            )
+            if key and key in table.column_names:
+                self._increment_stream_state(
+                    {key: table[key][-1].as_py()},
+                    context=context,
+                )
+            yield batch_config.encoding, [url]
+
+    def _build_select(self, context: types.Context | None = None) -> Select:
+        """Build the SELECT statement shared by RECORD and Arrow-BATCH sync paths.
+
+        Columns are labeled with their schema property name since Snowflake
+        returns unquoted identifiers in uppercase, which may not match it.
+        The label is force-quoted (``quoted_name(name, quote=True)``): a
+        plain lowercase label compiles unquoted, and Snowflake folds an
+        unquoted alias to uppercase in the actual result set regardless,
+        silently undoing the fix.
+
+        Args:
+            context: If partition context is provided, will read specifically from this
+                data slice.
+
+        Returns:
+            A SQLAlchemy Select statement for the stream's selected columns,
+            filtered and ordered by the replication key when one is set.
+        """
+        selected_column_names = self.get_selected_schema()["properties"].keys()
+        table = self.connector.get_table(
+            full_table_name=self.fully_qualified_name,
+            column_names=selected_column_names,
+        )
+        columns_by_casefold = {col.name.casefold(): col for col in table.columns}
+        query = sqlalchemy.select(
+            *[
+                columns_by_casefold[name.casefold()].label(
+                    sqlalchemy.sql.quoted_name(name, quote=True),
+                )
+                for name in selected_column_names
+                if name.casefold() in columns_by_casefold
+            ],
+        )
+
+        if self.replication_key:
+            replication_key_col = columns_by_casefold[self.replication_key.casefold()]
+            query = query.order_by(replication_key_col)
+
+            start_val = self.get_starting_replication_key_value(context)
+            if start_val:
+                query = query.where(replication_key_col >= start_val)
+
+        return query
 
     # Get records from stream
     # Overridden to use native objects under `if start_val:`
@@ -594,23 +765,13 @@ class SnowflakeStream(SQLStream):
             msg = f"Stream '{self.name}' does not support partitioning."
             raise NotImplementedError(msg)
 
-        selected_column_names = self.get_selected_schema()["properties"].keys()
-        table = self.connector.get_table(
-            full_table_name=self.fully_qualified_name,
-            column_names=selected_column_names,
-        )
-        query = table.select()
+        if not self.selected:
+            return
 
-        if self.replication_key:
-            replication_key_col = table.columns[self.replication_key]
-            query = query.order_by(replication_key_col)
-
-            start_val = self.get_starting_replication_key_value(context)
-            if start_val:
-                query = query.where(replication_key_col >= start_val)
+        query = self._build_select(context)
 
         if self.ABORT_AT_RECORD_COUNT is not None:
             query = query.limit(self.ABORT_AT_RECORD_COUNT)
 
-        for record in self.connector.execute(query).mappings():  # type: ignore[attr-defined]
+        for record in self.connector.execute(query).mappings():  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
             yield dict(record)
