@@ -22,12 +22,13 @@ import sqlalchemy.engine.reflection
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
 from singer_sdk import metrics
+from singer_sdk import typing as th
 from singer_sdk.exceptions import ConfigValidationError
 from singer_sdk.helpers._batch import BaseBatchFileEncoding, BatchConfig
 from singer_sdk.sql import SQLConnector, SQLStream
 from singer_sdk.sql.connector import SQLToJSONSchema
 from singer_sdk.streams.core import REPLICATION_FULL_TABLE, REPLICATION_INCREMENTAL
-from snowflake.sqlalchemy import URL
+from snowflake.sqlalchemy import TIMESTAMP_LTZ, TIMESTAMP_NTZ, TIMESTAMP_TZ, URL
 from sqlalchemy.sql import text
 
 from tap_snowflake.batch import rechunk, write_arrow_file
@@ -100,6 +101,21 @@ class SnowflakeConnector(SQLConnector):
     """Connects to the Snowflake SQL source."""
 
     sql_to_jsonschema_converter = SnowflakeToJSONSchema
+
+    @override
+    def to_jsonschema_type(
+        self,
+        sql_type: (
+            str
+            | sqlalchemy.types.TypeEngine[Any]
+            | type[sqlalchemy.types.TypeEngine[Any]]
+            | Any
+        ),
+    ) -> dict[str, Any]:
+        # These are not subclasses of the SQLAlchemy date and time types
+        if isinstance(sql_type, (TIMESTAMP_LTZ, TIMESTAMP_NTZ, TIMESTAMP_TZ)):
+            return th.DateTimeType.type_dict
+        return super().to_jsonschema_type(sql_type)
 
     def get_private_key(self) -> bytes:
         """Get private key from the right location."""
@@ -188,7 +204,6 @@ class SnowflakeConnector(SQLConnector):
             A SQLAlchemy engine.
         """
         connect_args: dict[str, Any] = {
-            "client_request_mfa_token": True,
             "client_store_temporary_credential": True,
         }
         if self.auth_method == SnowflakeAuthMethod.KEY_PAIR:
@@ -199,6 +214,8 @@ class SnowflakeConnector(SQLConnector):
             echo=False,
             pool_timeout=10,
             connect_args=connect_args,
+            # Keep VARIANT, OBJECT and ARRAY as JSON text, as the discovered schema says
+            enable_structured_type_json=False,
         )
 
         if self.auth_method == SnowflakeAuthMethod.BROWSER:

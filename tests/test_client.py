@@ -12,9 +12,17 @@ import pyarrow as pa
 import sqlalchemy as sa
 from singer_sdk.helpers._batch import BatchConfig
 from singer_sdk.singerlib import Catalog
-from snowflake.sqlalchemy import snowdialect
+from snowflake.sqlalchemy import (
+    ARRAY,
+    OBJECT,
+    TIMESTAMP_LTZ,
+    TIMESTAMP_NTZ,
+    TIMESTAMP_TZ,
+    VARIANT,
+    snowdialect,
+)
 
-from tap_snowflake.client import SnowflakeStream
+from tap_snowflake.client import SnowflakeConnector, SnowflakeStream
 from tap_snowflake.tap import TapSnowflake
 
 if t.TYPE_CHECKING:
@@ -180,3 +188,18 @@ def test_arrow_batches_publish_each_file_with_its_own_state(
         for i in batches
     ]
     assert bookmarks == [2, 4, 5]
+
+
+def test_semi_structured_columns_stay_json_text():
+    dialect = SnowflakeConnector(config=SAMPLE_CONFIG).create_engine().dialect
+
+    for column_type in (VARIANT(), OBJECT(), ARRAY()):
+        assert column_type.result_processor(dialect, None) is None
+
+
+def test_timestamp_columns_are_date_time():
+    connector = SnowflakeConnector(config=SAMPLE_CONFIG)
+
+    for column_type in (TIMESTAMP_LTZ(), TIMESTAMP_NTZ(), TIMESTAMP_TZ()):
+        schema = connector.to_jsonschema_type(column_type)
+        assert schema == {"type": ["string"], "format": "date-time"}
